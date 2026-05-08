@@ -1,0 +1,371 @@
+# ==============================================================================
+# Skills API - Docker Compose
+# ==============================================================================
+# Quick Start:
+#   cd docker
+#   cp .env.example .env
+#   # Edit .env with your API keys
+#   docker compose up -d
+#
+# Access:
+#   - Web UI: http://localhost:62600
+#   - API: http://localhost:62610
+#
+# With Nginx (production):
+#   docker compose --profile nginx up -d
+#   - Access: http://localhost (or your domain)
+#
+# For developers building from source, use docker-compose.dev.yaml instead.
+# ==============================================================================
+
+name: ai-maestro
+
+services:
+  # ============================================================================
+  # Database Service - PostgreSQL
+  # ============================================================================
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: maestro-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${DB_USER:-maestro}
+      - POSTGRES_PASSWORD=${DB_PASSWORD:-maestro123}
+      - POSTGRES_DB=${DB_NAME:-maestro}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./db/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro
+    ports:
+      - "${DB_PORT:-62620}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-maestro} -d ${DB_NAME:-maestro}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - maestro-network
+
+  # ============================================================================
+  # API Service - FastAPI Backend
+  # ============================================================================
+  api:
+    image: aimaestro/api:0.0.5
+    container_name: maestro-api
+    restart: unless-stopped
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - UNSTRUCTURED_API_KEY=${UNSTRUCTURED_API_KEY:-}
+      - RAGFLOW_API_KEY=${RAGFLOW_API_KEY:-}
+      - RAGFLOW_BASE_URL=${RAGFLOW_BASE_URL:-}
+      # Multi-LLM Provider API Keys
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - MOONSHOT_API_KEY=${MOONSHOT_API_KEY:-}
+      - CLAUDE_MODEL=${CLAUDE_MODEL:-claude-sonnet-4-5-20250929}
+      - AGENT_MAX_TURNS=${AGENT_MAX_TURNS:-60}
+      - DEBUG=${DEBUG:-false}
+      - TZ=${TZ:-UTC}
+      - DATABASE_URL=postgresql+asyncpg://${DB_USER:-maestro}:${DB_PASSWORD:-maestro123}@db:5432/${DB_NAME:-maestro}
+      # Internal paths (inside container)
+      - SKILLS_DIR=/app/skills
+      - DATA_DIR=/app/data
+      - LOGS_DIR=/app/logs
+      - UPLOADS_DIR=/app/uploads
+      - CONFIG_DIR=/app/config
+      - BACKUPS_DIR=/app/backups
+      # Memory / Embedding
+      - MEMORY_DIR=/app/memory
+      - EMBEDDING_PROVIDER=${EMBEDDING_PROVIDER:-openai}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-3-small}
+      - EMBEDDING_DIMENSIONS=${EMBEDDING_DIMENSIONS:-1536}
+      - EMBEDDING_API_KEY=${EMBEDDING_API_KEY:-}
+      - EMBEDDING_BASE_URL=${EMBEDDING_BASE_URL:-}
+    volumes:
+      - skills:/app/skills
+      - logs:/app/logs
+      - uploads:/app/uploads
+      - config:/app/config
+      - backups:/app/backups
+      - workspaces:/app/workspaces
+      - memory:/app/memory
+      - ./.env:/app/.env.seed:ro
+    ports:
+      - "${API_PORT:-62610}:62610"
+    depends_on:
+      db:
+        condition: service_healthy
+      executor-base:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:62610/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    # Linux: make host.docker.internal resolvable so the API container can
+    # reach a local LLM server (Ollama/vLLM/LM Studio) running on the host.
+    # Already resolvable on Docker Desktop (mac/win); harmless on Linux.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - maestro-network
+
+  # ============================================================================
+  # Web Service - Next.js Frontend
+  # ============================================================================
+  web:
+    image: aimaestro/web:0.0.5
+    container_name: maestro-web
+    restart: unless-stopped
+    environment:
+      - NEXT_PUBLIC_API_URL=http://api:62610
+      - TZ=${TZ:-UTC}
+    ports:
+      - "${WEB_PORT:-62600}:62600"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:62600/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - maestro-network
+
+  # ============================================================================
+  # Nginx - Reverse Proxy (Optional, use --profile nginx)
+  # ============================================================================
+  nginx:
+    image: nginx:alpine
+    container_name: maestro-nginx
+    restart: unless-stopped
+    profiles:
+      - nginx
+    ports:
+      - "${NGINX_PORT:-80}:80"
+      - "${NGINX_SSL_PORT:-443}:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - api
+      - web
+    networks:
+      - maestro-network
+
+  # ============================================================================
+  # Executor Services - Code Execution Containers
+  # ============================================================================
+  executor-base:
+    image: aimaestro/executor-base:0.0.5
+    container_name: maestro-executor-base
+    restart: unless-stopped
+    volumes:
+      - workspaces:/app/workspaces
+      - skills:/app/skills:ro
+      - uploads:/app/uploads:ro
+    environment:
+      - EXECUTOR_NAME=base
+      - EXECUTOR_PORT=62680
+      - SKILLS_DIR=/app/skills
+      - UPLOADS_DIR=/app/uploads
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-UTC}
+    networks:
+      - maestro-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:62680/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  executor-ml:
+    image: aimaestro/executor-ml:0.0.5
+    container_name: maestro-executor-ml
+    restart: unless-stopped
+    profiles:
+      - ml
+    volumes:
+      - workspaces:/app/workspaces
+      - skills:/app/skills:ro
+      - uploads:/app/uploads:ro
+    environment:
+      - EXECUTOR_NAME=ml
+      - EXECUTOR_PORT=62681
+      - SKILLS_DIR=/app/skills
+      - UPLOADS_DIR=/app/uploads
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-UTC}
+    networks:
+      - maestro-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:62681/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+
+  executor-cuda:
+    image: aimaestro/executor-cuda:0.0.5
+    container_name: maestro-executor-cuda
+    restart: unless-stopped
+    profiles:
+      - gpu
+    volumes:
+      - workspaces:/app/workspaces
+      - skills:/app/skills:ro
+      - uploads:/app/uploads:ro
+    environment:
+      - EXECUTOR_NAME=cuda
+      - EXECUTOR_PORT=62682
+      - SKILLS_DIR=/app/skills
+      - UPLOADS_DIR=/app/uploads
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-UTC}
+      - NVIDIA_VISIBLE_DEVICES=all
+    networks:
+      - maestro-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:62682/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  executor-chemscout:
+    image: aimaestro/executor-chemscout:0.0.5
+    container_name: maestro-executor-chemscout
+    restart: unless-stopped
+    profiles:
+      - chemscout
+    volumes:
+      - workspaces:/app/workspaces
+      - skills:/app/skills:ro
+      - uploads:/app/uploads:ro
+    environment:
+      - EXECUTOR_NAME=chemscout
+      - EXECUTOR_PORT=62680
+      - SKILLS_DIR=/app/skills
+      - UPLOADS_DIR=/app/uploads
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-UTC}
+    networks:
+      - maestro-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:62680/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+
+  executor-remotion:
+    image: aimaestro/executor-remotion:0.0.5
+    container_name: maestro-executor-remotion
+    restart: unless-stopped
+    profiles:
+      - remotion
+    volumes:
+      - workspaces:/app/workspaces
+      - skills:/app/skills:ro
+      - uploads:/app/uploads:ro
+    environment:
+      - EXECUTOR_NAME=remotion
+      - EXECUTOR_PORT=62680
+      - SKILLS_DIR=/app/skills
+      - UPLOADS_DIR=/app/uploads
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-UTC}
+    networks:
+      - maestro-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:62680/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+
+  executor-diagram:
+    image: aimaestro/executor-diagram:0.0.5
+    container_name: maestro-executor-diagram
+    restart: unless-stopped
+    profiles:
+      - diagram
+    volumes:
+      - workspaces:/app/workspaces
+      - skills:/app/skills:ro
+      - uploads:/app/uploads:ro
+    environment:
+      - EXECUTOR_NAME=diagram
+      - EXECUTOR_PORT=62680
+      - SKILLS_DIR=/app/skills
+      - UPLOADS_DIR=/app/uploads
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-UTC}
+    networks:
+      - maestro-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:62680/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+
+networks:
+  maestro-network:
+    driver: bridge
+
+volumes:
+  db_data:
+    driver: local
+  workspaces:
+    driver: local
+  skills:
+    driver: local
+  config:
+    driver: local
+  logs:
+    driver: local
+  uploads:
+    driver: local
+  backups:
+    driver: local
+  memory:
+    driver: local
